@@ -1,19 +1,106 @@
-const CACHE_NAME = 'micro-rivals-10.7';
-const PRECACHE = [
-  './index.html', './Urban_Wards_Weapons_10.7.html', './Urban_Wards_Weapons_10.6.html', './manifest.webmanifest',
-  './icon-192.png', './icon-512.png', './apple-touch-icon.png'
+// micro-rivals-v2: precache only the latest build once (not every versioned copy).
+// Older SW used cache.addAll on index + 10.7 + 10.6 (~18MB). addAll is all-or-nothing,
+// so iPhone Safari often failed the install and the game never worked offline.
+const CACHE_NAME = 'micro-rivals-v2';
+
+const PRECACHE_SMALL = [
+  './manifest.webmanifest',
+  './icon-192.png',
+  './icon-512.png',
+  './apple-touch-icon.png'
 ];
-self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(PRECACHE)).then(() => self.skipWaiting()));
+
+const INDEX_ALIASES = [
+  './',
+  './index.html',
+  './Urban_Wards_Weapons_10.7.html'
+];
+
+const NAV_TIMEOUT_MS = 3000;
+
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+
+    await Promise.all(PRECACHE_SMALL.map(async (url) => {
+      try {
+        const res = await fetch(url, { cache: 'reload' });
+        if (res.ok) await cache.put(url, res);
+      } catch (_) { /* keep installing even if an icon fails */ }
+    }));
+
+    try {
+      const indexRes = await fetch('./index.html', { cache: 'reload' });
+      if (indexRes.ok) {
+        await Promise.all(INDEX_ALIASES.map((url) => cache.put(url, indexRes.clone())));
+      }
+    } catch (_) { /* install can still complete; runtime caching may fill this later */ }
+
+    await self.skipWaiting();
+  })());
 });
-self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(names => Promise.all(
-    names.filter(name => name.startsWith('micro-rivals-') && name !== CACHE_NAME)
-      .map(name => caches.delete(name))
-  )).then(() => self.clients.claim()));
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const names = await caches.keys();
+    await Promise.all(
+      names
+        .filter((name) => name.startsWith('micro-rivals-') && name !== CACHE_NAME)
+        .map((name) => caches.delete(name))
+    );
+    await self.clients.claim();
+  })());
 });
-self.addEventListener('fetch', event => {
-  event.respondWith(caches.match(event.request).then(cached => cached ||
-    fetch(event.request).catch(() => caches.match('./index.html'))
-  ));
+
+function isNavigation(request) {
+  if (request.mode === 'navigate') return true;
+  const accept = request.headers.get('accept') || '';
+  return request.method === 'GET' && accept.includes('text/html');
+}
+
+async function networkFirst(request) {
+  try {
+    const net = await Promise.race([
+      fetch(request),
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('timeout')), NAV_TIMEOUT_MS);
+      })
+    ]);
+    if (net && net.ok) {
+      const cache = await caches.open(CACHE_NAME);
+      cache.put(request, net.clone());
+      return net;
+    }
+    throw new Error('bad-network-response');
+  } catch (_) {
+    return (await caches.match(request, { ignoreSearch: true }))
+      || (await caches.match('./index.html'))
+      || (await caches.match('./'));
+  }
+}
+
+async function cacheFirst(request) {
+  const cached = await caches.match(request, { ignoreSearch: true });
+  if (cached) return cached;
+  const net = await fetch(request);
+  if (net && (net.ok || net.type === 'opaque')) {
+    const cache = await caches.open(CACHE_NAME);
+    cache.put(request, net.clone());
+  }
+  return net;
+}
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+
+  const url = new URL(request.url);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  if (isNavigation(request)) {
+    event.respondWith(networkFirst(request));
+    return;
+  }
+
+  event.respondWith(cacheFirst(request));
 });
